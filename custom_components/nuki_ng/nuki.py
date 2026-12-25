@@ -197,7 +197,19 @@ class NukiInterface:
     def can_bridge(self):
         return True if self.token and self.bridge else False
 
-    async def web_get_last_log(self, dev_id: str):
+    async def web_get_logs(self, dev_id: str):
+        """Derive both sensors from one Web API snapshot."""
+        entries = await self.web_async_json(
+            lambda r, h: r.get(
+                self.web_url(f"/smartlock/{dev_id}/log"), headers=h, timeout=10
+            )
+        )
+        if not isinstance(entries, list) or not all(isinstance(row, dict) for row in entries):
+            raise HomeAssistantError("Invalid Nuki Web log response")
+        return self._last_log(entries), self._last_unlock_log(entries)
+
+    @staticmethod
+    def _last_log(entries):
         lock_actions_map = {
             1: "unlock",
             2: "lock",
@@ -213,11 +225,9 @@ class NukiInterface:
             6: "activate_continuous_mode",
             7: "deactivate_continuous_mode",
         } for t in OPENER_DEVICE_TYPES})
-        response = await self.web_async_json(
-            lambda r, h: r.get(self.web_url(f"/smartlock/{dev_id}/log"), headers=h)
-        )
-        _LOGGER.debug(f"web_get_last_log ({dev_id}): {response}")
-        for item in response:
+        for item in entries:
+            if not isinstance(item.get("date"), str):
+                continue
             actions_map = device_actions_map.get(item.get("deviceType"), {})
             if item.get("action") in actions_map.keys():
                 return {
@@ -227,17 +237,16 @@ class NukiInterface:
                 }
         return dict()
 
-    async def web_get_last_unlock_log(self, dev_id: str):
+    @staticmethod
+    def _last_unlock_log(entries):
         actions_map = {
             1: "unlock",
             3: "unlatch",
             5: "lock_n_go_unlatch",
         }
-        response = await self.web_async_json(
-            lambda r, h: r.get(self.web_url(f"/smartlock/{dev_id}/log"), headers=h)
-        )
-        _LOGGER.debug(f"web_get_last_unlock_log ({dev_id}): {response}")
-        for item in response:
+        for item in entries:
+            if not isinstance(item.get("date"), str):
+                continue
             if item.get("action") in actions_map.keys():
                 # unlock, unlatch, lock'n'go with unlatch
                 return {
@@ -350,6 +359,7 @@ class NukiCoordinator(DataUpdateCoordinator):
         self.entry = entry
         self.bridge_link = {}
         self.auth_links = {}
+        self._log_failures = set()
         self.api = NukiInterface(
             hass,
             bridge=config.get("address"),
@@ -450,17 +460,18 @@ class NukiCoordinator(DataUpdateCoordinator):
                         _LOGGER.exception(f"Error while fetching auth: {err}")
                         item["web_auth"] = self.device_data(dev_id).get("web_auth", {})
                     try:
-                        item["last_unlock_log"] = await self.api.web_get_last_unlock_log(web_id)
-                    except HomeAssistantError as err:
-                        _LOGGER.warning("Despite being configured, Web API request has failed")
-                        _LOGGER.exception(f"Error while fetching last unlock log entry: {err}")
-                        item["last_unlock_log"] = self.device_data(dev_id).get("last_unlock_log", {})
-                    try:
-                        item["last_log"] = await self.api.web_get_last_log(web_id)
-                    except HomeAssistantError as err:
-                        _LOGGER.warning("Despite being configured, Web API request has failed")
-                        _LOGGER.exception(f"Error while fetching last log entry: {err}")
-                        item["last_log"] = self.device_data(dev_id).get("last_log", {})
+                        item["last_log"], item["last_unlock_log"] = await self.api.web_get_logs(web_id)
+                    except (HomeAssistantError, requests.RequestException) as err:
+                        if dev_id not in self._log_failures:
+                            _LOGGER.warning("Nuki Web history unavailable for %s: %s", dev_id, err)
+                            self._log_failures.add(dev_id)
+                        previous = self.device_data(dev_id)
+                        item["last_log"] = previous.get("last_log", {})
+                        item["last_unlock_log"] = previous.get("last_unlock_log", {})
+                    else:
+                        if dev_id in self._log_failures:
+                            self._log_failures.remove(dev_id)
+                            _LOGGER.info("Nuki Web history available again for %s", dev_id)
                 if web_list:
                     item["config"] = web_list.get(web_id, {}).get("config")
                     item["advancedConfig"] = web_list.get(web_id, {}).get("advancedConfig")
