@@ -348,6 +348,8 @@ class NukiInterface:
 class NukiCoordinator(DataUpdateCoordinator):
     def __init__(self, hass, entry, config: dict):
         self.entry = entry
+        self.bridge_link = {}
+        self.auth_links = {}
         self.api = NukiInterface(
             hass,
             bridge=config.get("address"),
@@ -528,13 +530,13 @@ class NukiCoordinator(DataUpdateCoordinator):
             raise HomeAssistantError("Not supported")
 
     def device_data(self, dev_id: str):
-        return self.data.get("devices", {}).get(dev_id, {})
+        return (self.data or {}).get("devices", {}).get(dev_id, {})
 
     def web_id(self, dev_id: str):
         return self.device_data(dev_id).get("webId", dev_id)
 
     def info_data(self):
-        return self.data.get("info", {})
+        return (self.data or {}).get("bridge_info") or {}
 
     def is_lock(self, dev_id: str) -> bool:
         return self.device_data(dev_id).get("deviceType") in LOCK_DEVICE_TYPES
