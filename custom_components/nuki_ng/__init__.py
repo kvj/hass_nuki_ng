@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import logging
 from homeassistant.core import HomeAssistant
-from homeassistant.helpers import service
+from homeassistant.helpers import device_registry as dr, service
 from homeassistant.helpers.entity import EntityCategory
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
@@ -28,9 +28,36 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry):
     entry.runtime_data = coordinator
 
     await coordinator.async_config_entry_first_refresh()
+    _register_parents(dr.async_get(hass), coordinator)
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
 
     return True
+
+
+def _register_parents(registry, coordinator):
+    """Resolve parents before HA starts setting up entity platforms in parallel."""
+    def register(identifier, name, **links):
+        device = registry.async_get_or_create(
+            config_entry_id=coordinator.entry.entry_id,
+            identifiers={(DOMAIN, identifier)},
+            manufacturer="Nuki",
+            name=name,
+            **links,
+        )
+        # HA 2026.8 introduced via_device_id and deprecated via_device.
+        if "via_device_id" in dr.DeviceInfo.__annotations__:
+            return {"via_device_id": device.id}
+        return {"via_device": (DOMAIN, identifier)}
+
+    bridge_id = coordinator.info_data().get("ids", {}).get("hardwareId")
+    if bridge_id:
+        coordinator.bridge_link = register(bridge_id, "Nuki Bridge")
+
+    for device_id, data in coordinator.data["devices"].items():
+        if data.get("web_auth"):
+            coordinator.auth_links[device_id] = register(
+                device_id, f"Nuki {data.get('name', device_id)}", **coordinator.bridge_link
+            )
 
 
 async def async_unload_entry(hass: HomeAssistant, entry):
@@ -141,20 +168,10 @@ class NukiEntity(CoordinatorEntity):
             return "Nuki Opener"
         return "Nuki Device"
 
-    # ---- FIXED device_info --------------------------------------
-
     @property
     def device_info(self):
-        """
-        Correct HA-compatible device definition.
-        Ensures:
-        - identifiers use (DOMAIN, id)
-        - via_device only set if bridge_id exists
-        """
-        # Bridge Hardware-ID (may be None)
-        bridge_id = self.coordinator.info_data().get("ids", {}).get("hardwareId")
-
-        info = {
+        return {
+            **self.coordinator.bridge_link,
             "identifiers": {(DOMAIN, self.device_id)},
             "name": self.get_name,
             "manufacturer": "Nuki",
@@ -162,11 +179,6 @@ class NukiEntity(CoordinatorEntity):
             "sw_version": self.data.get("firmwareVersion"),
         }
 
-        # Add bridging only when valid
-        if bridge_id:
-            info["via_device"] = (DOMAIN, bridge_id)
-
-        return info
 
 
 # ------------------------------------------------------
