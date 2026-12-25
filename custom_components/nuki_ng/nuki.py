@@ -10,6 +10,7 @@ from homeassistant.helpers.network import get_url
 from homeassistant.components import webhook
 from homeassistant.exceptions import HomeAssistantError
 
+import asyncio
 import requests
 import logging
 import json
@@ -24,6 +25,9 @@ _LOGGER = logging.getLogger(__name__)
 BRIDGE_DISCOVERY_API = "https://api.nuki.io/discover/bridges"
 BRIDGE_HOOK = "nuki_ng_bridge_hook"
 BRIDGE_TIMEOUT = 10
+BRIDGE_GAP = 0.25
+BRIDGE_RETRY_DELAYS = (0.5, 1.0)
+BRIDGE_READS = {"/info", "/list", "/callback/list"}
 
 LOCK_DEVICE_TYPES = (0, 3, 4, 5)
 OPENER_DEVICE_TYPES = (2,)
@@ -38,6 +42,52 @@ class NukiInterface:
         self.token = token
         self.web_token = web_token
         self.use_hashed = False
+        self._bridge_lock = asyncio.Lock()
+        self._callback_lock = asyncio.Lock()
+        self._bridge_ready = 0.0
+
+    async def _bridge_request(self, path, extra=None):
+        """Serialize local requests. Even state-changing Bridge commands use GET."""
+        loop = asyncio.get_running_loop()
+        delays = BRIDGE_RETRY_DELAYS if path in BRIDGE_READS else ()
+
+        def request():
+            response = requests.get(
+                self.bridge_url(path, extra), timeout=BRIDGE_TIMEOUT, allow_redirects=False
+            )
+            if response.status_code in (429, 502, 503, 504):
+                raise requests.ConnectionError(f"HTTP {response.status_code}")
+            if not 200 <= response.status_code < 300:
+                raise HomeAssistantError(f"Bridge {path}: HTTP {response.status_code}")
+            return response.json() if response.status_code == 200 else {}
+
+        for attempt in range(len(delays) + 1):
+            try:
+                async with self._bridge_lock:
+                    remaining = self._bridge_ready - loop.time()
+                    if remaining > 0:
+                        await asyncio.sleep(remaining)
+                    job = self.hass.async_add_executor_job(request)
+                    try:
+                        return await asyncio.shield(job)
+                    except asyncio.CancelledError:
+                        # A cancelled waiter cannot stop an in-flight blocking GET.
+                        await asyncio.gather(job, return_exceptions=True)
+                        raise
+                    finally:
+                        self._bridge_ready = loop.time() + BRIDGE_GAP
+            except (
+                requests.ConnectionError,
+                requests.Timeout,
+                requests.exceptions.ChunkedEncodingError,
+                requests.exceptions.JSONDecodeError,
+            ) as err:
+                # Request exceptions may contain the API token in the URL.
+                reason = type(err).__name__
+                if attempt == len(delays):
+                    raise HomeAssistantError(f"Bridge {path}: {reason}") from None
+                _LOGGER.debug("Retrying Bridge %s after %s", path, reason)
+                await asyncio.sleep(delays[attempt])
 
     async def async_json(self, cb):
         response = await self.hass.async_add_executor_job(lambda: cb(requests))
@@ -74,20 +124,20 @@ class NukiInterface:
         return f"{url}{path}?token={self.token}{extra_str}"
 
     async def bridge_list(self):
-        data = await self.async_json(lambda r: r.get(self.bridge_url("/list"), timeout=BRIDGE_TIMEOUT))
+        data = await self._bridge_request("/list")
         result = dict()
         for item in data:
             result[item.get("nukiId")] = item
         return result
 
     async def bridge_info(self):
-        return await self.async_json(lambda r: r.get(self.bridge_url("/info"), timeout=BRIDGE_TIMEOUT))
+        return await self._bridge_request("/info")
 
     async def bridge_reboot(self):
-        return await self.async_json(lambda r: r.get(self.bridge_url("/reboot"), timeout=BRIDGE_TIMEOUT))
+        return await self._bridge_request("/reboot")
 
     async def bridge_fwupdate(self):
-        return await self.async_json(lambda r: r.get(self.bridge_url("/fwupdate"), timeout=BRIDGE_TIMEOUT))
+        return await self._bridge_request("/fwupdate")
 
     async def bridge_lock_action(self, dev_id: str, action: str, device_type):
         actions_map = {
@@ -102,18 +152,9 @@ class NukiInterface:
             "activate_continuous_mode": 4,
             "deactivate_continuous_mode": 5,
         }
-        return await self.async_json(
-            lambda r: r.get(
-                self.bridge_url(
-                    "/lockAction",
-                    dict(
-                        action=actions_map[action],
-                        nukiId=dev_id,
-                        deviceType=device_type,
-                    ),
-                ),
-                timeout=BRIDGE_TIMEOUT
-            )
+        return await self._bridge_request(
+            "/lockAction",
+            dict(action=actions_map[action], nukiId=dev_id, deviceType=device_type),
         )
 
     async def web_lock_action(self, dev_id: str, action: str):
@@ -137,51 +178,44 @@ class NukiInterface:
             )
         )
 
+    async def _callbacks(self):
+        data = await self._bridge_request("/callback/list")
+        return data["callbacks"]
+
+    async def _remove_callback_id(self, callback_id):
+        result = await self._bridge_request("/callback/remove", {"id": callback_id})
+        if not result.get("success", True):
+            raise HomeAssistantError(result.get("message"))
+
     async def bridge_remove_callback(self, callback: str):
-        callbacks = await self.async_json(
-            lambda r: r.get(self.bridge_url("/callback/list"), timeout=BRIDGE_TIMEOUT)
-        )
-        _LOGGER.debug(f"bridge_remove_callback: {callbacks}, {callback}")
-        callbacks_list = callbacks.get("callbacks", [])
-        for item in callbacks_list:
-            if item["url"] == callback:
-                result = await self.async_json(
-                    lambda r: r.get(
-                        self.bridge_url("/callback/remove", {"id": item["id"]}),
-                        timeout=BRIDGE_TIMEOUT
-                    )
-                )
-                if not result.get("success", True):
-                    raise HomeAssistantError(result.get("message"))
-                return True
-        return False
+        async with self._callback_lock:
+            for item in await self._callbacks():
+                if item["url"] == callback:
+                    await self._remove_callback_id(item["id"])
+                    return True
+            return False
 
     async def bridge_check_callback(self, callback: str):
-        callbacks = await self.async_json(
-            lambda r: r.get(self.bridge_url("/callback/list"), timeout=BRIDGE_TIMEOUT)
-        )
-        _LOGGER.debug(f"bridge_check_callback: {callbacks}, {callback}")
-        result = dict()
-        callbacks_list = callbacks.get("callbacks", [])
-        if len(callbacks_list) and callbacks_list[0]["url"] == callback:
-            _LOGGER.debug("Callback is set")
-            return callbacks_list
-        add_callbacks = [callback]
-        for item in callbacks_list:
-            if item["url"] != callback:
-                add_callbacks.append(item["url"])
-            await self.bridge_remove_callback(item["url"])
-        for callback_url in add_callbacks[:3]:
-            result = await self.async_json(
-                lambda r: r.get(self.bridge_url("/callback/add", {"url": callback_url}), timeout=BRIDGE_TIMEOUT)
-            )
+        """Keep one copy of our callback without evicting other clients."""
+        async with self._callback_lock:
+            return await self._ensure_callback(callback)
+
+    async def _ensure_callback(self, callback):
+        callbacks = await self._callbacks()
+        ours = sorted(item["id"] for item in callbacks if item["url"] == callback)
+        if len(ours) == 1:
+            return callbacks
+        if ours:
+            # Slots are renumbered after removal.
+            for callback_id in reversed(ours[1:]):
+                await self._remove_callback_id(callback_id)
+        else:
+            if len(callbacks) >= 3:
+                raise HomeAssistantError("No free callback slot on the Bridge")
+            result = await self._bridge_request("/callback/add", {"url": callback})
             if not result.get("success", True):
                 raise HomeAssistantError(result.get("message"))
-        _LOGGER.debug("Callback is set - re-added")
-        callbacks = await self.async_json(
-            lambda r: r.get(self.bridge_url("/callback/list"), timeout=BRIDGE_TIMEOUT)
-        )
-        return callbacks.get("callbacks", [])
+        return await self._callbacks()
 
     def web_url(self, path):
         return f"https://api.nuki.io{path}"
